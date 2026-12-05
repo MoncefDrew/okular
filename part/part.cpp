@@ -24,6 +24,10 @@
 
 #include "config-okular.h"
 
+#include <QVariant>
+
+#include <optional>
+
 // qt/kde includes
 #include <QApplication>
 #include <QClipboard>
@@ -112,6 +116,7 @@
 #include "fileprinterpreview.h"
 #include "findbar.h"
 #include "gui/signatureguiutils.h"
+#include "gui/tocmodel.h"
 #include "layers.h"
 #include "minibar.h"
 #include "okmenutitle.h"
@@ -306,6 +311,89 @@ int Okular::Part::numberOfParts = 0;
 
 namespace Okular
 {
+class LibraryCoverObserver : public Okular::DocumentObserver
+{
+public:
+    LibraryCoverObserver(Part *part, Document *document)
+        : m_part(part)
+        , m_document(document)
+    {
+    }
+
+    ~LibraryCoverObserver() override
+    {
+        cancel();
+    }
+
+    void requestCover(int maxWidth, int maxHeight)
+    {
+        if (!m_part || !m_document || !m_document->isOpened() || m_document->pages() == 0) {
+            return;
+        }
+        const QString mime = m_document->documentInfo().get(DocumentInfo::MimeType);
+        if (mime == QLatin1String("text/plain") || mime == QLatin1String("text/markdown")) {
+            return;
+        }
+        const Page *page = m_document->page(0);
+        if (!page || page->width() <= 0 || page->height() <= 0) {
+            return;
+        }
+        QSize target(qRound(page->width()), qRound(page->height()));
+        target.scale(qMax(1, maxWidth), qMax(1, maxHeight), Qt::KeepAspectRatio);
+        if (target.width() < 1 || target.height() < 1) {
+            return;
+        }
+
+        if (!m_registered) {
+            m_document->addObserver(this);
+            m_registered = true;
+        }
+
+        if (page->hasPixmap(this, target.width(), target.height())) {
+            if (const QPixmap *pix = page->getPixmap(this); pix && !pix->isNull()) {
+                Q_EMIT m_part->coverImageReady(m_part->currentDocument(), pix->toImage());
+                cancel();
+                return;
+            }
+        }
+
+        auto *req = new PixmapRequest(this, 0, target.width(), target.height(), 1.0, 1, PixmapRequest::Asynchronous);
+        m_document->requestPixmaps({req}, Document::RemoveAllPrevious);
+    }
+
+    void cancel()
+    {
+        if (m_registered && m_document) {
+            m_document->cancelPixmapRequests(this);
+            m_document->removeObserver(this);
+            m_registered = false;
+        }
+    }
+
+    void notifyPageChanged(int page, int flags) override
+    {
+        if (page != 0 || !(flags & DocumentObserver::Pixmap) || !m_part || !m_document || !m_document->isOpened()) {
+            return;
+        }
+        const Page *p = m_document->page(0);
+        if (!p) {
+            return;
+        }
+        if (const QPixmap *pix = p->getPixmap(this); pix && !pix->isNull()) {
+            const QImage img = pix->toImage();
+            cancel();
+            if (!img.isNull()) {
+                Q_EMIT m_part->coverImageReady(m_part->currentDocument(), img);
+            }
+        }
+    }
+
+private:
+    Part *m_part = nullptr;
+    Document *m_document = nullptr;
+    bool m_registered = false;
+};
+
 Part::Part(QObject *parent, const QVariantList &args)
     : KParts::ReadWritePart(parent)
     , m_tempfile(nullptr)
@@ -388,8 +476,10 @@ Part::Part(QObject *parent, const QVariantList &args)
 
     // [left toolbox optional item: Table of Contents] | []
     m_toc = new TOC(nullptr, m_document);
+    m_toc->setReadingStatusEnabled(m_embedMode == NativeShellMode || m_embedMode == UnknownEmbedMode);
     connect(m_toc.data(), &TOC::hasTOC, this, &Part::enableTOC);
     connect(m_toc.data(), &TOC::rightClick, this, &Part::slotShowTOCMenu);
+    connect(m_toc.data(), &TOC::sectionStatusesChanged, this, &Part::sectionStatusesChanged);
 
     // [left toolbox optional item: Layers] | []
     m_layers = new Layers(nullptr, m_document);
@@ -993,6 +1083,8 @@ Part::~Part()
     delete m_bookmarkList;
     delete m_infoTimer;
     delete m_signaturePanel;
+    delete m_coverObserver;
+    m_coverObserver = nullptr;
 
     delete m_document;
 
@@ -1256,6 +1348,13 @@ void Part::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)
 void Part::notifyViewportChanged(bool /*smoothMove*/)
 {
     updateViewActions();
+    if (!m_document->isOpened()) {
+        return;
+    }
+    const Okular::DocumentViewport viewport = m_document->viewport();
+    if (viewport.isValid()) {
+        Q_EMIT readingPositionChanged(viewport.pageNumber + 1, viewport.toString());
+    }
 }
 
 void Part::notifyPageChanged(int page, int flags)
@@ -1295,6 +1394,92 @@ uint Part::currentPage()
 QString Part::currentDocument()
 {
     return m_document->currentDocument().toDisplayString(QUrl::PreferLocalFile);
+}
+
+QString Part::currentViewport() const
+{
+    if (!m_document->isOpened()) {
+        return QString();
+    }
+    return m_document->viewport().toString();
+}
+
+void Part::setNextViewport(const QString &viewportDesc, int pageNumber)
+{
+    Okular::DocumentViewport vp(viewportDesc);
+    if (!vp.isValid() && pageNumber > 0) {
+        vp = Okular::DocumentViewport(pageNumber - 1);
+    }
+    if (vp.isValid()) {
+        m_document->setNextDocumentViewport(vp);
+    }
+}
+
+void Part::requestCoverImage(int maxWidth, int maxHeight)
+{
+    if (!m_coverObserver) {
+        m_coverObserver = new LibraryCoverObserver(this, m_document);
+    }
+    m_coverObserver->requestCover(maxWidth, maxHeight);
+}
+
+void Part::applyLibrarySectionStatuses(const QVariantMap &statusesByKey)
+{
+    if (m_toc) {
+        m_toc->applySectionStatuses(statusesByKey);
+    }
+}
+
+static void collectOutlineForLibrary(const QVector<Okular::DocumentSynopsis::Element> &elements,
+                                     const QString &parentKey,
+                                     QVariantList &out,
+                                     int &order,
+                                     const Okular::Document *document)
+{
+    for (int index = 0; index < elements.size(); ++index) {
+        const Okular::DocumentSynopsis::Element &element = elements.at(index);
+        QString identity = element.title();
+        if (!element.url().isEmpty()) {
+            identity += QLatin1Char('|') + element.url();
+        } else if (const auto namedDestination = element.viewPortName()) {
+            identity += QLatin1Char('|') + *namedDestination;
+        }
+        const QString key = parentKey + QLatin1Char('/') + QString::number(index) + QLatin1Char(':') + identity;
+
+        QVariantMap entry;
+        entry.insert(QStringLiteral("sectionKey"), key);
+        entry.insert(QStringLiteral("parentKey"), parentKey);
+        entry.insert(QStringLiteral("title"), element.title());
+        entry.insert(QStringLiteral("sortOrder"), order);
+        std::optional<Okular::DocumentViewport> viewport = element.viewPort();
+        if (!viewport) {
+            if (const auto namedDestination = element.viewPortName()) {
+                const auto namedViewport = document->metaData(QStringLiteral("NamedViewport"), *namedDestination).value<Okular::DocumentViewport>();
+                if (namedViewport.pageNumber >= 0) {
+                    viewport = namedViewport;
+                }
+            }
+        }
+        entry.insert(QStringLiteral("pageNumber"), viewport && viewport->pageNumber >= 0 ? viewport->pageNumber + 1 : -1);
+        ++order;
+        out.append(entry);
+        collectOutlineForLibrary(element.children(), key, out, order, document);
+    }
+}
+
+QVariantList Part::outlineForLibrary() const
+{
+    QVariantList outline;
+    if (!m_document->isOpened()) {
+        return outline;
+    }
+    const Okular::DocumentSynopsis *synopsis = m_document->documentSynopsis();
+    if (!synopsis) {
+        return outline;
+    }
+    int order = 0;
+    collectOutlineForLibrary(synopsis->children(), QString(), outline, order, m_document);
+    return outline;
 }
 
 QString Part::documentMetaData(const QString &metaData) const
@@ -1777,6 +1962,7 @@ bool Part::openFile()
     } else if (m_cliPrintAndExit) {
         slotPrint();
     }
+    Q_EMIT documentOpened();
     return true;
 }
 
@@ -1925,6 +2111,14 @@ bool Part::closeUrl(bool promptToSave)
         // If we're swapping the backing file, we don't want to close the
         // current one when openUrl() calls us internally
         return true; // pretend it worked
+    }
+
+    if (m_coverObserver) {
+        m_coverObserver->cancel();
+    }
+
+    if (m_document->isOpened()) {
+        Q_EMIT documentAboutToClose();
     }
 
     m_document->setHistoryClean(true);
@@ -3203,6 +3397,33 @@ void Part::showMenu(const Okular::Page *page, const QPoint point, const QString 
 
     QMenu popup;
     if (showTOCActions) {
+        if (m_toc && m_toc->isReadingStatusEnabled()) {
+            const QPersistentModelIndex tocIndex(m_toc->contextMenuIndex());
+            if (tocIndex.isValid() && m_toc->model()) {
+                const auto state = m_toc->model()->readStatusForIndex(tocIndex);
+                const bool hasChildren = m_toc->model()->hasChildren(tocIndex);
+                if (state != TOCModel::Read) {
+                    const QString label = hasChildren ? i18n("Mark Section and Subsections as Read") : i18n("Mark as Read");
+                    popup.addAction(QIcon::fromTheme(QStringLiteral("checkmark"), QIcon::fromTheme(QStringLiteral("dialog-ok-apply"))),
+                                    label,
+                                    m_toc.data(),
+                                    [this, tocIndex]() {
+                                        if (tocIndex.isValid()) {
+                                            m_toc->setSectionReadStatus(tocIndex, true);
+                                        }
+                                    });
+                }
+                if (state != TOCModel::Unread) {
+                    const QString label = hasChildren ? i18n("Mark Section and Subsections as Unread") : i18n("Mark as Unread");
+                    popup.addAction(QIcon::fromTheme(QStringLiteral("edit-clear")), label, m_toc.data(), [this, tocIndex]() {
+                        if (tocIndex.isValid()) {
+                            m_toc->setSectionReadStatus(tocIndex, false);
+                        }
+                    });
+                }
+                popup.addSeparator();
+            }
+        }
         popup.addAction(i18n("Expand Whole Section"), m_toc.data(), &TOC::expandRecursively);
         popup.addAction(i18n("Collapse Whole Section"), m_toc.data(), &TOC::collapseRecursively);
         popup.addAction(i18n("Expand All"), m_toc.data(), &TOC::expandAll);

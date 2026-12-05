@@ -1,12 +1,16 @@
 <?xml version="1.0"?>
 <!DOCTYPE gui SYSTEM "kpartgui.dtd">
-<gui version="11" name="okular_shell" >
+<gui version="12" name="okular_shell" >
  <MenuBar>
   <Menu name="file" >
    <DefineGroup append="open_merge" name="file_open" />
    <DefineGroup append="save_merge" name="file_save" />
    <DefineGroup append="print_merge" name="file_print" />
    <Action name="undo-close-tab" append="open_merge" />
+  </Menu>
+  <Menu name="go" >
+   <text>&amp;Go</text>
+   <Action name="go_home_library" />
   </Menu>
   <!--Menu name="view" >
    <Action name="fullscreen" />
@@ -22,6 +26,7 @@
  </MenuBar>
  <ToolBar noMerge="1" name="mainToolBar" >
   <text>Main Toolbar</text>
+  <Action name="go_home_library" />
   <!--Action name="file_open_recent" /-->
   <!--Action name="file_print" /-->
  </ToolBar>

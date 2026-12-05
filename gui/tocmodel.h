@@ -9,6 +9,7 @@
 
 #include <QAbstractItemModel>
 #include <QList>
+#include <QVariantMap>
 
 namespace Okular
 {
@@ -28,7 +29,22 @@ class TOCModel : public QAbstractItemModel
     Q_PROPERTY(int count READ count NOTIFY countChanged)
 
 public:
-    enum Roles { PageRole = 0x000f0001, PageLabelRole, HighlightRole, HighlightedParentRole };
+    enum Roles {
+        PageRole = 0x000f0001,
+        PageLabelRole,
+        HighlightRole,
+        HighlightedParentRole,
+        ReadStatusRole,
+        SectionKeyRole,
+        ReadingTrackingEnabledRole
+    };
+
+    enum SectionReadState {
+        Unread = 0,
+        Partial = 1,
+        Read = 2,
+    };
+    Q_ENUM(SectionReadState)
 
     explicit TOCModel(Okular::Document *document, QObject *parent = nullptr);
     ~TOCModel() override;
@@ -57,6 +73,16 @@ public:
     Okular::DocumentViewport viewportForIndex(const QModelIndex &index) const;
     QString urlForIndex(const QModelIndex &index) const;
 
+    void setReadingTrackingEnabled(bool enabled);
+    bool isReadingTrackingEnabled() const;
+    SectionReadState readStatusForIndex(const QModelIndex &index) const;
+    QString sectionKeyForIndex(const QModelIndex &index) const;
+    QVariantMap toggleReadStatus(const QModelIndex &index);
+    QVariantMap setReadStatus(const QModelIndex &index, bool read);
+    void applySectionStatuses(const QVariantMap &statusesByKey);
+    QVariantMap allSectionStatuses() const;
+    void leafProgress(int *readLeaves, int *totalLeaves) const;
+
     int count() const
     {
         return rowCount();
@@ -64,6 +90,8 @@ public:
 
 Q_SIGNALS:
     void countChanged();
+    void sectionStatusesChanged(const QVariantMap &changedStatuses);
+    void leafProgressChanged(int readLeaves, int totalLeaves);
 
 private:
     // storage

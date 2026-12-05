@@ -25,6 +25,13 @@ ecm_add_test(shelltest.cpp ../shell/shellutils.cpp
     LINK_LIBRARIES Qt6::Test okularcore
 )
 
+if(BUILD_DESKTOP)
+    ecm_add_test(librarydatabasetest.cpp ../shell/librarydatabase.cpp
+        TEST_NAME "librarydatabasetest"
+        LINK_LIBRARIES Qt6::Test Qt6::Sql
+    )
+endif()
+
 if(Poppler_Qt6_FOUND)
     if (BUILD_DESKTOP)
         ecm_add_test(parttest.cpp closedialoghelper.cpp
@@ -134,9 +141,9 @@ ecm_add_test(check_distinguished_name_parser.cpp
     LINK_LIBRARIES Qt6::Test)
 
 if(BUILD_DESKTOP)
-    ecm_add_test(mainshelltest.cpp ../shell/okular_main.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/welcomescreen.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp
+    ecm_add_test(mainshelltest.cpp ../shell/okular_main.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/librarydatabase.cpp ../shell/covermanager.cpp ../shell/bookcardwidget.cpp ../shell/libraryhomepage.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp
         TEST_NAME "mainshelltest"
-        LINK_LIBRARIES Qt6::Test okularpart okularcore
+        LINK_LIBRARIES Qt6::Test Qt6::Sql KF6::Archive KF6::KIOGui okularpart okularcore
     )
     target_compile_definitions(mainshelltest PRIVATE OKULAR_BINARY="$<TARGET_FILE:okular>")
 
@@ -146,13 +153,33 @@ if(BUILD_DESKTOP)
 endif()
 
 if(BUILD_DESKTOP)
-    ecm_add_test(annotationtoolbartest.cpp ../shell/okular_main.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/welcomescreen.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp ../shell/welcomescreen.ui
+    ecm_add_test(annotationtoolbartest.cpp ../shell/okular_main.cpp ../shell/shellutils.cpp ../shell/shell.cpp ../shell/librarydatabase.cpp ../shell/covermanager.cpp ../shell/bookcardwidget.cpp ../shell/libraryhomepage.cpp ../gui/recentitemsmodel.cpp closedialoghelper.cpp
         TEST_NAME "annotationtoolbartest"
-        LINK_LIBRARIES Qt6::Test okularpart
+        LINK_LIBRARIES Qt6::Test Qt6::Sql KF6::Archive KF6::KIOGui okularpart
     )
 
     if (HAVE_X11)
         target_link_libraries(annotationtoolbartest Qt6::GuiPrivate)
+    endif()
+endif()
+
+if(BUILD_DESKTOP)
+    ecm_add_test(libraryhomepagetest.cpp ../shell/shell.cpp ../shell/shellutils.cpp ../shell/librarydatabase.cpp ../shell/covermanager.cpp ../shell/bookcardwidget.cpp ../shell/libraryhomepage.cpp ../gui/recentitemsmodel.cpp
+        TEST_NAME "libraryhomepagetest"
+        LINK_LIBRARIES Qt6::Test Qt6::Widgets Qt6::Sql KF6::Archive KF6::KIOGui okularpart okularcore
+    )
+
+    if (HAVE_X11)
+        target_link_libraries(libraryhomepagetest Qt6::GuiPrivate)
+    endif()
+
+    ecm_add_test(tocstatustrackingtest.cpp ../shell/shell.cpp ../shell/shellutils.cpp ../shell/librarydatabase.cpp ../shell/covermanager.cpp ../shell/bookcardwidget.cpp ../shell/libraryhomepage.cpp ../gui/recentitemsmodel.cpp
+        TEST_NAME "tocstatustrackingtest"
+        LINK_LIBRARIES Qt6::Test Qt6::Widgets Qt6::Sql KF6::Archive KF6::KIOGui okularpart okularcore
+    )
+
+    if (HAVE_X11)
+        target_link_libraries(tocstatustrackingtest Qt6::GuiPrivate)
     endif()
 endif()
 

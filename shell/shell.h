@@ -25,14 +25,19 @@
 #else
 #define Q_NOREPLY
 #endif
+#include <QHash>
+#include <QImage>
 #include <QStackedWidget>
+#include <QStringList>
 
-#include "welcomescreen.h"
+#include "librarydatabase.h"
+#include "libraryhomepage.h"
 
 class Sidebar;
 class KRecentFilesAction;
 class KToggleAction;
 class QTabWidget;
+class QTimer;
 class KPluginFactory;
 
 /**
@@ -143,9 +148,20 @@ private Q_SLOTS:
 
     void hideWelcomeScreen();
     void showWelcomeScreen();
+    void toggleHomePage();
     void refreshRecentsOnWelcomeScreen();
 
     void forgetRecentItem(QUrl const &url);
+    void importBooks();
+    void openLibraryBook(qint64 bookId);
+    void removeLibraryBook(qint64 bookId);
+    void handleCoverImageReady(const QString &documentPath, const QImage &image);
+    void handleSectionStatusesChanged(const QVariantMap &changedStatuses);
+    void recordOpenedDocument();
+    void recordDocumentClosed();
+    void scheduleReadingProgress(int pageNumber, const QString &viewport);
+    void commitReadingProgress();
+    void processNextProbeBook();
 
 Q_SIGNALS:
     void moveSplitter(int sideWidgetSize);
@@ -160,6 +176,13 @@ private:
     int findTabIndex(QObject *sender) const;
     int findTabIndex(const QUrl &url) const;
     void readRecentFilesSettings();
+    bool hasOpenDocument() const;
+    void refreshHomePage();
+    void updateHomePageBook(qint64 bookId);
+    void prepareRestoreFromLibrary(QObject *part, const QUrl &url, const QString &serializedOptions);
+    QList<QUrl> selectDocumentUrls(const QString &dialogTitle);
+    void importSingleBook(const QString &filePath);
+    void enqueueMetadataProbe(const QString &filePath);
 
 private:
     void reloadAllXML();
@@ -177,7 +200,7 @@ private:
     bool m_unique;
     QTabWidget *m_tabWidget;
     KToggleAction *m_openInTab;
-    WelcomeScreen *m_welcomeScreen;
+    LibraryHomePage *m_homePage = nullptr;
     QStackedWidget *m_centralStackedWidget;
     Sidebar *m_sidebar = nullptr;
 
@@ -199,8 +222,23 @@ private:
     QAction *m_undoCloseTab;
     QAction *m_showSidebarAction = nullptr;
     QAction *m_lockSidebarAction = nullptr;
+    QAction *m_homeAction = nullptr;
 
     bool m_isValid;
+
+    LibraryDatabase *m_library = nullptr;
+    QTimer *m_progressTimer = nullptr;
+    QObject *m_progressPart = nullptr;
+    struct ReadingSession {
+        qint64 bookId = -1;
+        QString sessionId;
+        int pageNumber = -1;
+        QString viewport;
+    };
+    QHash<QObject *, ReadingSession> m_readingSessions;
+    QStringList m_pendingProbePaths;
+    KParts::ReadWritePart *m_probePart = nullptr;
+    QTimer *m_probeTimeoutTimer = nullptr;
 };
 
 #endif

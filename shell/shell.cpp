@@ -50,12 +50,16 @@
 #include <QObject>
 #include <QPointer>
 #include <QScreen>
+#include <QFileInfo>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
+#include <QUuid>
+#include <QVariant>
 
 // local includes
 #include "../interfaces/viewerinterface.h"
+#include "covermanager.h"
 #include "kdocumentviewer.h"
 #include "shellutils.h"
 
@@ -214,15 +218,21 @@ Shell::Shell(const QString &serializedOptions)
         m_centralStackedWidget = new ResizableStackedWidget();
         setCentralWidget(m_centralStackedWidget);
 
-        // Setup the welcome screen
-        m_welcomeScreen = new WelcomeScreen(this);
-        connect(m_welcomeScreen, &WelcomeScreen::openClicked, this, &Shell::fileOpen);
-        connect(m_welcomeScreen, &WelcomeScreen::closeClicked, this, &Shell::hideWelcomeScreen);
-        connect(m_welcomeScreen, &WelcomeScreen::recentItemClicked, this, [this](const QUrl &url) { openUrl(url); });
-        connect(m_welcomeScreen, &WelcomeScreen::forgetRecentItem, this, &Shell::forgetRecentItem);
-        m_centralStackedWidget->addWidget(m_welcomeScreen);
+        // Setup the library home page
+        m_homePage = new LibraryHomePage(this);
+        connect(m_homePage, &LibraryHomePage::addBookClicked, this, &Shell::importBooks);
+        connect(m_homePage, &LibraryHomePage::openFileClicked, this, &Shell::fileOpen);
+        connect(m_homePage, &LibraryHomePage::returnToReaderClicked, this, &Shell::hideWelcomeScreen);
+        connect(m_homePage, &LibraryHomePage::bookClicked, this, &Shell::openLibraryBook);
+        connect(m_homePage, &LibraryHomePage::removeBookRequested, this, &Shell::removeLibraryBook);
+        connect(m_homePage, &LibraryHomePage::statisticsPeriodChanged, this, [this]() {
+            if (m_library && m_library->isOpen()) {
+                m_homePage->setStatistics(m_library->statistics(m_homePage->selectedStatisticsPeriod()));
+            }
+        });
+        m_centralStackedWidget->addWidget(m_homePage);
 
-        m_welcomeScreen->installEventFilter(this);
+        m_homePage->installEventFilter(this);
 
         // Setup tab bar
         m_tabWidget = new QTabWidget(this);
@@ -246,13 +256,13 @@ Shell::Shell(const QString &serializedOptions)
         m_sidebar->setContextMenuPolicy(Qt::ActionsContextMenu);
         m_sidebar->setWindowTitle(i18n("Sidebar"));
         connect(m_sidebar, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-            // sync sidebar visibility with the m_showSidebarAction only if welcome screen is hidden
-            if (m_showSidebarAction && m_centralStackedWidget->currentWidget() != m_welcomeScreen) {
+            // sync sidebar visibility with the m_showSidebarAction only if home page is hidden
+            if (m_showSidebarAction && m_centralStackedWidget->currentWidget() != m_homePage) {
                 m_showSidebarAction->setChecked(visible);
             }
-            if (m_centralStackedWidget->currentWidget() == m_welcomeScreen) {
+            if (m_centralStackedWidget->currentWidget() == m_homePage) {
                 // MainWindow tries hard to make its child dockwidgets shown, but during
-                // welcome screen we don't want to see the sidebar,
+                // home page we don't want to see the sidebar,
                 // so try a bit more to actually hide it.
                 m_sidebar->hide();
             }
@@ -305,7 +315,24 @@ Shell::Shell(const QString &serializedOptions)
         QDBusConnection::sessionBus().registerObject(QStringLiteral("/okularshell"), this, QDBusConnection::ExportScriptableSlots);
 #endif // HAVE_DBUS
 
-        // Make sure that the welcome scren is visible on startup.
+        m_progressTimer = new QTimer(this);
+        m_progressTimer->setSingleShot(true);
+        connect(m_progressTimer, &QTimer::timeout, this, &Shell::commitReadingProgress);
+
+        qApp->installEventFilter(this);
+
+        m_probeTimeoutTimer = new QTimer(this);
+        m_probeTimeoutTimer->setSingleShot(true);
+        connect(m_probeTimeoutTimer, &QTimer::timeout, this, &Shell::processNextProbeBook);
+
+        m_library = new LibraryDatabase;
+        if (!m_library->open(LibraryDatabase::defaultDatabasePath())) {
+            qWarning("Okular library database could not be opened: %s", qPrintable(m_library->lastError()));
+            delete m_library;
+            m_library = nullptr;
+        }
+
+        // Make sure that the home page is visible on startup.
         showWelcomeScreen();
     } else {
         m_isValid = false;
@@ -385,7 +412,16 @@ Shell::~Shell()
     }
 #endif // HAVE_DBUS
 
+    m_pendingProbePaths.clear();
+    if (m_probePart) {
+        m_probePart->disconnect(this);
+        m_probePart->closeUrl(false);
+        delete m_probePart;
+        m_probePart = nullptr;
+    }
+
     delete m_tabWidget;
+    delete m_library;
 }
 
 // Open a new document if we have space for it
@@ -459,13 +495,13 @@ bool Shell::canOpenDocs(int numDocs, int desktop)
 
 void Shell::openUrl(const QUrl &url, const QString &serializedOptions)
 {
-    hideWelcomeScreen();
-
     const int activeTab = m_tabWidget->currentIndex();
     KParts::ReadWritePart *const activePart = m_tabs[activeTab].part;
     if (!activePart->url().isEmpty()) {
         if (m_unique) {
+            hideWelcomeScreen();
             applyOptionsToPart(activePart, serializedOptions);
+            prepareRestoreFromLibrary(activePart, url, serializedOptions);
             activePart->openUrl(url);
         } else {
             if (qobject_cast<Okular::ViewerInterface *>(activePart)->openNewFilesInTabs()) {
@@ -477,10 +513,12 @@ void Shell::openUrl(const QUrl &url, const QString &serializedOptions)
             }
         }
     } else {
+        hideWelcomeScreen();
         m_tabWidget->setTabText(activeTab, url.fileName());
         m_tabWidget->setTabToolTip(activeTab, url.fileName());
 
         applyOptionsToPart(activePart, serializedOptions);
+        prepareRestoreFromLibrary(activePart, url, serializedOptions);
         bool openOk = activePart->openUrl(url);
         const bool isstdin = url.fileName() == QLatin1String("-") || url.scheme() == QLatin1String("fd");
         if (!isstdin) {
@@ -565,7 +603,6 @@ void Shell::setupActions()
     m_recent->setToolBarMode(KRecentFilesAction::MenuMode);
     connect(m_recent, &QAction::triggered, this, &Shell::showOpenRecentMenu);
     connect(m_recent, &KRecentFilesAction::recentListCleared, this, &Shell::refreshRecentsOnWelcomeScreen);
-    connect(m_welcomeScreen, &WelcomeScreen::forgetAllRecents, m_recent, &KRecentFilesAction::clear);
     m_recent->setToolTip(i18n("Click to open a file\nClick and hold to open a recent file"));
     m_recent->setWhatsThis(i18n("<b>Click</b> to open a file or <b>Click and hold</b> to select a recent file"));
     m_printAction = KStandardAction::print(this, SLOT(print()), actionCollection());
@@ -624,6 +661,14 @@ void Shell::setupActions()
     m_lockSidebarAction->setText(i18n("Lock Sidebar"));
     connect(m_lockSidebarAction, &QAction::triggered, m_sidebar, &Sidebar::setLocked);
     m_sidebar->addAction(m_lockSidebarAction);
+
+    m_homeAction = actionCollection()->addAction(QStringLiteral("go_home_library"));
+    m_homeAction->setCheckable(true);
+    m_homeAction->setIcon(QIcon::fromTheme(QStringLiteral("go-home")));
+    m_homeAction->setText(i18n("Home Library"));
+    m_homeAction->setToolTip(i18n("Show your personal book library"));
+    actionCollection()->setDefaultShortcut(m_homeAction, QKeySequence(Qt::ALT | Qt::Key_Home));
+    connect(m_homeAction, &QAction::triggered, this, &Shell::toggleHomePage);
 }
 
 void Shell::saveProperties(KConfigGroup &group)
@@ -656,11 +701,8 @@ void Shell::readProperties(const KConfigGroup &group)
     }
 }
 
-void Shell::fileOpen()
+QList<QUrl> Shell::selectDocumentUrls(const QString &dialogTitle)
 {
-    // this slot is called whenever the File->Open menu is selected,
-    // the Open shortcut is pressed (usually CTRL+O) or the Open toolbar
-    // button is clicked
     const int activeTab = m_tabWidget->currentIndex();
     if (!m_fileformatsscanned) {
         const KDocumentViewer *const doc = qobject_cast<KDocumentViewer *>(m_tabs[activeTab].part);
@@ -726,16 +768,26 @@ void Shell::fileOpen()
         dlg->setNameFilters(namePatterns);
     }
 
-    dlg->setWindowTitle(i18n("Open Document")); /* cppcheck-suppress nullPointerRedundantCheck ; QPointer things here is not understood*/
-    if (dlg->exec() && dlg) {                   /* cppcheck-suppress nullPointerRedundantCheck ; QPointer things here is not understood*/
-        const QList<QUrl> urlList = dlg->selectedUrls();
-        for (const QUrl &url : urlList) {
-            openUrl(url);
-        }
+    QList<QUrl> urlList;
+    dlg->setWindowTitle(dialogTitle); /* cppcheck-suppress nullPointerRedundantCheck ; QPointer things here is not understood*/
+    if (dlg->exec() && dlg) {        /* cppcheck-suppress nullPointerRedundantCheck ; QPointer things here is not understood*/
+        urlList = dlg->selectedUrls();
     }
 
     if (dlg) {
         delete dlg.data();
+    }
+    return urlList;
+}
+
+void Shell::fileOpen()
+{
+    // this slot is called whenever the File->Open menu is selected,
+    // the Open shortcut is pressed (usually CTRL+O) or the Open toolbar
+    // button is clicked
+    const QList<QUrl> urlList = selectDocumentUrls(i18n("Open Document"));
+    for (const QUrl &url : urlList) {
+        openUrl(url);
     }
 }
 
@@ -996,6 +1048,7 @@ void Shell::openNewTab(const QUrl &url, const QString &serializedOptions)
 
     setActiveTab(m_tabs.size() - 1);
 
+    prepareRestoreFromLibrary(part, url, serializedOptions);
     if (part->openUrl(url)) {
         m_recent->addUrl(url);
         saveRecents();
@@ -1039,6 +1092,11 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     // Formatting disabled to keep signature normalized
     connect(part, SIGNAL(requestOpenNewlySignedFile(QString,int)), this, SLOT(openNewlySignedFile(QString,int)));
     connect(part, SIGNAL(fitWindowToPage(QSize,QSize)), this, SLOT(slotFitWindowToPage(QSize,QSize)));
+    connect(part, SIGNAL(documentOpened()), this, SLOT(recordOpenedDocument()));
+    connect(part, SIGNAL(documentAboutToClose()), this, SLOT(recordDocumentClosed()));
+    connect(part, SIGNAL(readingPositionChanged(int,QString)), this, SLOT(scheduleReadingProgress(int,QString)));
+    connect(part, SIGNAL(coverImageReady(QString,QImage)), this, SLOT(handleCoverImageReady(QString,QImage)));
+    connect(part, SIGNAL(sectionStatusesChanged(QVariantMap)), this, SLOT(handleSectionStatusesChanged(QVariantMap)));
     // clang-format on
     // NOLINTEND(clazy-old-style-connect);
 }
@@ -1129,7 +1187,17 @@ int Shell::findTabIndex(QObject *sender) const
 
 int Shell::findTabIndex(const QUrl &url) const
 {
-    auto it = std::find_if(m_tabs.begin(), m_tabs.end(), [&url](const TabState state) { return state.part->url() == url; });
+    const QString targetCanonical = url.isLocalFile() ? QFileInfo(url.toLocalFile()).canonicalFilePath() : QString();
+    auto it = std::find_if(m_tabs.begin(), m_tabs.end(), [&url, &targetCanonical](const TabState &state) {
+        const QUrl tabUrl = state.part->url();
+        if (tabUrl == url) {
+            return true;
+        }
+        if (!targetCanonical.isEmpty() && tabUrl.isLocalFile()) {
+            return QFileInfo(tabUrl.toLocalFile()).canonicalFilePath() == targetCanonical;
+        }
+        return false;
+    });
     return (it != m_tabs.end()) ? std::distance(m_tabs.begin(), it) : -1;
 }
 
@@ -1159,21 +1227,42 @@ void Shell::hideWelcomeScreen()
     m_centralStackedWidget->setCurrentWidget(m_tabWidget);
     m_sidebar->setVisible(m_showSidebarAction->isChecked());
     m_showSidebarAction->setEnabled(true);
+    if (m_homeAction) {
+        m_homeAction->setChecked(false);
+    }
 }
 
 void Shell::showWelcomeScreen()
 {
     m_showSidebarAction->setEnabled(false);
-    m_centralStackedWidget->setCurrentWidget(m_welcomeScreen);
+    if (m_homePage) {
+        m_homePage->setHasOpenDocument(hasOpenDocument());
+        refreshHomePage();
+        m_centralStackedWidget->setCurrentWidget(m_homePage);
+    }
     m_sidebar->setVisible(false);
+    if (m_homeAction) {
+        m_homeAction->setChecked(true);
+    }
+}
 
-    refreshRecentsOnWelcomeScreen();
+void Shell::toggleHomePage()
+{
+    if (m_centralStackedWidget->currentWidget() == m_homePage) {
+        if (hasOpenDocument()) {
+            hideWelcomeScreen();
+        } else if (m_homeAction) {
+            m_homeAction->setChecked(true);
+        }
+    } else {
+        showWelcomeScreen();
+    }
 }
 
 void Shell::refreshRecentsOnWelcomeScreen()
 {
     saveRecents();
-    m_welcomeScreen->loadRecents();
+    refreshHomePage();
 }
 
 void Shell::forgetRecentItem(QUrl const &url)
@@ -1188,22 +1277,456 @@ void Shell::forgetRecentItem(QUrl const &url)
 void Shell::triggerUpdateRecentItems(const int maxItems)
 {
     m_recent->setMaxItems(maxItems);
-    m_welcomeScreen->setMaxRecentItems(m_recent->maxItems());
     // saveRecents() dumps the recent files in correct order to KConfigGroup, respecting the allowed no. of recent items, discarding older items if needed
     refreshRecentsOnWelcomeScreen();
     m_recent->loadEntries(KSharedConfig::openConfig()->group(RecentFilesGroupKey()));
 }
 
+bool Shell::hasOpenDocument() const
+{
+    for (const TabState &tab : m_tabs) {
+        if (tab.part && !tab.part->url().isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Shell::refreshHomePage()
+{
+    if (!m_homePage) {
+        return;
+    }
+    if (!m_library || !m_library->isOpen()) {
+        m_homePage->setBooks({}, {});
+        m_homePage->setStatistics(LibraryDatabase::Statistics{});
+        return;
+    }
+    m_homePage->setBooks(m_library->books(), m_library->recentBooks(6));
+    m_homePage->setStatistics(m_library->statistics(m_homePage->selectedStatisticsPeriod()));
+}
+
+void Shell::updateHomePageBook(qint64 bookId)
+{
+    if (!m_homePage || !m_library || !m_library->isOpen() || bookId < 0) {
+        return;
+    }
+    if (const auto updated = m_library->book(bookId)) {
+        m_homePage->updateBook(*updated);
+        m_homePage->setStatistics(m_library->statistics(m_homePage->selectedStatisticsPeriod()));
+    }
+}
+
+void Shell::prepareRestoreFromLibrary(QObject *part, const QUrl &url, const QString &serializedOptions)
+{
+    if (!part || !m_library || !m_library->isOpen() || !url.isLocalFile() || url.hasFragment() || !ShellUtils::page(serializedOptions).isEmpty()) {
+        return;
+    }
+    const auto stored = m_library->bookByPath(url.toLocalFile());
+    if (!stored) {
+        return;
+    }
+    if (!stored->viewport.isEmpty() || stored->pageNumber > 0) {
+        QMetaObject::invokeMethod(part, "setNextViewport", Q_ARG(QString, stored->viewport), Q_ARG(int, stored->pageNumber));
+    }
+}
+
+void Shell::importBooks()
+{
+    if (!m_library || !m_library->isOpen()) {
+        return;
+    }
+    const QList<QUrl> urls = selectDocumentUrls(i18n("Add Books to Library"));
+    for (const QUrl &url : urls) {
+        if (url.isLocalFile()) {
+            importSingleBook(url.toLocalFile());
+        }
+    }
+    refreshHomePage();
+}
+
+void Shell::importSingleBook(const QString &filePath)
+{
+    const QFileInfo info(filePath);
+    if (!info.exists() || !info.isFile() || !m_library || !m_library->isOpen()) {
+        return;
+    }
+
+    QString hashError;
+    const QString contentId = LibraryDatabase::contentIdForFile(info.absoluteFilePath(), &hashError);
+    if (contentId.isEmpty()) {
+        qWarning("Could not identify %s: %s", qPrintable(filePath), qPrintable(hashError));
+        return;
+    }
+
+    const CoverManager::ExtractedMetadata extracted = CoverManager::extractFromFile(info.absoluteFilePath(), contentId);
+
+    LibraryDatabase::AddBookRequest request;
+    request.path = info.absoluteFilePath();
+    request.title = extracted.title;
+    request.author = extracted.author;
+    request.coverPath = extracted.coverPath;
+    request.mimeType = extracted.mimeType;
+
+    const LibraryDatabase::AddBookResult added = m_library->addBook(request);
+    if (added.bookId < 0) {
+        qWarning("Could not add %s to library: %s", qPrintable(filePath), qPrintable(added.error));
+        return;
+    }
+
+    if (extracted.coverPath.isEmpty() && extracted.mimeType != QLatin1String("text/plain") && extracted.mimeType != QLatin1String("text/markdown")) {
+        enqueueMetadataProbe(info.absoluteFilePath());
+    }
+}
+
+void Shell::enqueueMetadataProbe(const QString &filePath)
+{
+    if (!m_pendingProbePaths.contains(filePath)) {
+        m_pendingProbePaths.append(filePath);
+    }
+    if (!m_probePart && (!m_probeTimeoutTimer || !m_probeTimeoutTimer->isActive())) {
+        QMetaObject::invokeMethod(this, "processNextProbeBook", Qt::QueuedConnection);
+    }
+}
+
+void Shell::processNextProbeBook()
+{
+    if (m_probeTimeoutTimer) {
+        m_probeTimeoutTimer->stop();
+    }
+
+    if (m_pendingProbePaths.isEmpty()) {
+        if (m_probePart) {
+            m_probePart->disconnect(this);
+            m_probePart->closeUrl(false);
+            m_probePart->deleteLater();
+            m_probePart = nullptr;
+        }
+        return;
+    }
+
+    if (!m_probePart && m_partFactory) {
+        // Unparented ViewerWidgetMode part so Shell::findChild<Okular::Part*>() only finds active reader tabs.
+        m_probePart = m_partFactory->create<KParts::ReadWritePart>(nullptr, {QStringLiteral("ViewerWidget")});
+        if (m_probePart) {
+            // NOLINTBEGIN(clazy-old-style-connect)
+            connect(m_probePart, SIGNAL(coverImageReady(QString,QImage)), this, SLOT(handleCoverImageReady(QString,QImage)));
+            // NOLINTEND(clazy-old-style-connect)
+        }
+    }
+
+    if (!m_probePart) {
+        m_pendingProbePaths.clear();
+        return;
+    }
+
+    const QString filePath = m_pendingProbePaths.takeFirst();
+    m_probePart->closeUrl(false);
+    if (m_probePart->openUrl(QUrl::fromLocalFile(filePath)) && m_library && m_library->isOpen()) {
+        if (const auto stored = m_library->bookByPath(filePath)) {
+            const auto partMeta = [this](const char *key) {
+                QString value;
+                QMetaObject::invokeMethod(m_probePart, "documentMetaData", Q_RETURN_ARG(QString, value), Q_ARG(QString, QString::fromLatin1(key)));
+                return value;
+            };
+            LibraryDatabase::BookMetadata md;
+            const QString t = partMeta("title");
+            if (!t.isEmpty()) {
+                md.title = t;
+            }
+            const QString a = partMeta("author");
+            if (!a.isEmpty()) {
+                md.author = a;
+            }
+            const QString m = partMeta("mimeType");
+            if (!m.isEmpty()) {
+                md.mimeType = m;
+            }
+            const int pages = partMeta("pages").toInt();
+            if (pages > 0) {
+                md.pageCount = pages;
+            }
+            m_library->updateMetadata(stored->id, md);
+            updateHomePageBook(stored->id);
+        }
+        QMetaObject::invokeMethod(m_probePart, "requestCoverImage", Q_ARG(int, 360), Q_ARG(int, 540));
+        if (m_probeTimeoutTimer) {
+            m_probeTimeoutTimer->start(2000);
+        }
+    } else {
+        QMetaObject::invokeMethod(this, "processNextProbeBook", Qt::QueuedConnection);
+    }
+}
+
+void Shell::openLibraryBook(qint64 bookId)
+{
+    if (!m_library || !m_library->isOpen()) {
+        return;
+    }
+    const auto bookOpt = m_library->book(bookId);
+    if (!bookOpt) {
+        refreshHomePage();
+        return;
+    }
+    if (bookOpt->fileMissing || !QFileInfo::exists(bookOpt->path)) {
+        KMessageBox::error(this,
+                           i18n("The document \"%1\" could not be found at:\n%2", bookOpt->title, bookOpt->path),
+                           i18n("Document Not Found"));
+        refreshHomePage();
+        return;
+    }
+
+    const QUrl url = QUrl::fromLocalFile(bookOpt->path);
+    const int existingTab = findTabIndex(url);
+    if (existingTab >= 0) {
+        setActiveTab(existingTab);
+        hideWelcomeScreen();
+        return;
+    }
+
+    openUrl(url);
+}
+
+void Shell::removeLibraryBook(qint64 bookId)
+{
+    if (!m_library || !m_library->isOpen()) {
+        return;
+    }
+    m_library->removeBook(bookId);
+    refreshHomePage();
+}
+
+void Shell::handleCoverImageReady(const QString &documentPath, const QImage &image)
+{
+    if (m_library && m_library->isOpen() && !documentPath.isEmpty() && !image.isNull()) {
+        if (const auto stored = m_library->bookByPath(documentPath)) {
+            const QString coverPath = CoverManager::saveCoverImage(stored->contentId, image);
+            if (!coverPath.isEmpty()) {
+                LibraryDatabase::BookMetadata md;
+                md.coverPath = coverPath;
+                m_library->updateMetadata(stored->id, md);
+                updateHomePageBook(stored->id);
+            }
+        }
+    }
+
+    if (sender() == m_probePart) {
+        if (m_probeTimeoutTimer) {
+            m_probeTimeoutTimer->stop();
+        }
+        QMetaObject::invokeMethod(this, "processNextProbeBook", Qt::QueuedConnection);
+    }
+}
+
+void Shell::handleSectionStatusesChanged(const QVariantMap &changedStatuses)
+{
+    if (!m_library || !m_library->isOpen() || changedStatuses.isEmpty()) {
+        return;
+    }
+
+    QObject *part = sender();
+    if (!part) {
+        return;
+    }
+
+    const auto it = m_readingSessions.constFind(part);
+    if (it == m_readingSessions.cend()) {
+        return;
+    }
+
+    QHash<QString, LibraryDatabase::SectionStatus> updates;
+    updates.reserve(changedStatuses.size());
+    for (auto mapIt = changedStatuses.cbegin(); mapIt != changedStatuses.cend(); ++mapIt) {
+        updates.insert(mapIt.key(), mapIt.value().toBool() ? LibraryDatabase::SectionStatus::Read : LibraryDatabase::SectionStatus::Unread);
+    }
+
+    if (m_library->setSectionsReadStatus(it->bookId, updates, it->sessionId)) {
+        updateHomePageBook(it->bookId);
+    }
+}
+
+void Shell::recordOpenedDocument()
+{
+    if (!m_library || !m_library->isOpen()) {
+        return;
+    }
+
+    QObject *part = sender();
+    if (!part) {
+        return;
+    }
+
+    QString path;
+    if (!QMetaObject::invokeMethod(part, "currentDocument", Q_RETURN_ARG(QString, path)) || path.isEmpty() || !QFileInfo(path).isFile()) {
+        return;
+    }
+
+    const auto metadata = [part](const char *key) {
+        QString value;
+        QMetaObject::invokeMethod(part, "documentMetaData", Q_RETURN_ARG(QString, value), Q_ARG(QString, QString::fromLatin1(key)));
+        return value;
+    };
+
+    LibraryDatabase::AddBookRequest request;
+    request.path = path;
+    request.title = metadata("title");
+    request.author = metadata("author");
+    request.mimeType = metadata("mimeType");
+    request.pageCount = metadata("pages").toInt();
+
+    const LibraryDatabase::AddBookResult added = m_library->addBook(request);
+    if (added.bookId < 0) {
+        qWarning("Could not add %s to the library: %s", qPrintable(path), qPrintable(added.error));
+        return;
+    }
+
+    QVariantList outline;
+    if (QMetaObject::invokeMethod(part, "outlineForLibrary", Q_RETURN_ARG(QVariantList, outline)) && !outline.isEmpty()) {
+        QList<LibraryDatabase::SectionDraft> drafts;
+        drafts.reserve(outline.size());
+        for (const QVariant &entry : outline) {
+            const QVariantMap map = entry.toMap();
+            LibraryDatabase::SectionDraft draft;
+            draft.sectionKey = map.value(QStringLiteral("sectionKey")).toString();
+            draft.parentKey = map.value(QStringLiteral("parentKey")).toString();
+            draft.title = map.value(QStringLiteral("title")).toString();
+            draft.sortOrder = map.value(QStringLiteral("sortOrder")).toInt();
+            draft.pageNumber = map.value(QStringLiteral("pageNumber"), -1).toInt();
+            if (!draft.sectionKey.isEmpty() && !draft.title.isEmpty()) {
+                drafts.append(draft);
+            }
+        }
+        if (!drafts.isEmpty()) {
+            m_library->replaceSections(added.bookId, drafts);
+        }
+    }
+
+    const QList<LibraryDatabase::Section> storedSections = m_library->sections(added.bookId);
+    if (!storedSections.isEmpty()) {
+        QVariantMap statusMap;
+        for (const LibraryDatabase::Section &sec : storedSections) {
+            statusMap.insert(sec.sectionKey, sec.readStatus == LibraryDatabase::SectionStatus::Read);
+        }
+        QMetaObject::invokeMethod(part, "applyLibrarySectionStatuses", Q_ARG(QVariantMap, statusMap));
+    }
+
+    const auto existingBook = m_library->book(added.bookId);
+
+    uint page = 0;
+    QString viewport;
+    QMetaObject::invokeMethod(part, "currentPage", Q_RETURN_ARG(uint, page));
+    QMetaObject::invokeMethod(part, "currentViewport", Q_RETURN_ARG(QString, viewport));
+    if (page > 0) {
+        const bool finishedByChapters = existingBook && existingBook->totalLeafSections > 0
+            && existingBook->readLeafSections >= existingBook->totalLeafSections;
+        const bool keepFinished = existingBook && existingBook->readingStatus == LibraryDatabase::ReadingStatus::Finished
+            && (existingBook->pageNumber == int(page) || finishedByChapters);
+        if (!keepFinished) {
+            m_library->updateReadingPosition(added.bookId, int(page), viewport);
+        }
+    }
+
+    if (!existingBook || existingBook->coverPath.isEmpty() || !QFileInfo::exists(existingBook->coverPath)) {
+        const QString contentId = existingBook ? existingBook->contentId : LibraryDatabase::contentIdForFile(path);
+        const CoverManager::ExtractedMetadata extracted = CoverManager::extractFromFile(path, contentId);
+        if (!extracted.coverPath.isEmpty()) {
+            LibraryDatabase::BookMetadata md;
+            md.coverPath = extracted.coverPath;
+            m_library->updateMetadata(added.bookId, md);
+        } else {
+            QMetaObject::invokeMethod(part, "requestCoverImage", Q_ARG(int, 360), Q_ARG(int, 540));
+        }
+    }
+
+    const auto previous = m_readingSessions.constFind(part);
+    if (previous != m_readingSessions.cend()) {
+        if (m_progressPart == part && m_progressTimer) {
+            m_progressTimer->stop();
+            m_progressPart = nullptr;
+        }
+        m_library->recordActivity(previous->bookId, previous->sessionId, previous->pageNumber, previous->viewport, LibraryDatabase::ActivityKind::Close);
+    }
+
+    ReadingSession session;
+    session.bookId = added.bookId;
+    session.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    session.pageNumber = page > 0 ? int(page) : -1;
+    session.viewport = viewport;
+    m_readingSessions.insert(part, session);
+    m_library->recordActivity(session.bookId, session.sessionId, session.pageNumber, session.viewport, LibraryDatabase::ActivityKind::Open);
+
+    if (m_homePage) {
+        m_homePage->setHasOpenDocument(hasOpenDocument());
+        refreshHomePage();
+    }
+}
+
+void Shell::recordDocumentClosed()
+{
+    QObject *part = sender();
+    if (!part || !m_library || !m_library->isOpen()) {
+        m_readingSessions.remove(part);
+        return;
+    }
+
+    const auto it = m_readingSessions.constFind(part);
+    if (it == m_readingSessions.cend()) {
+        return;
+    }
+    if (m_progressPart == part && m_progressTimer) {
+        m_progressTimer->stop();
+        m_progressPart = nullptr;
+        m_library->updateReadingPosition(it->bookId, it->pageNumber, it->viewport);
+    }
+    const qint64 bookId = it->bookId;
+    m_library->recordActivity(bookId, it->sessionId, it->pageNumber, it->viewport, LibraryDatabase::ActivityKind::Close);
+    m_readingSessions.remove(part);
+    updateHomePageBook(bookId);
+}
+
+void Shell::scheduleReadingProgress(int pageNumber, const QString &viewport)
+{
+    QObject *part = sender();
+    if (!part || !m_library || !m_library->isOpen() || !m_progressTimer) {
+        return;
+    }
+
+    const auto it = m_readingSessions.find(part);
+    if (it == m_readingSessions.end() || (it->pageNumber == pageNumber && it->viewport == viewport)) {
+        return;
+    }
+
+    it->pageNumber = pageNumber;
+    it->viewport = viewport;
+    m_progressPart = part;
+    m_progressTimer->start(1500);
+}
+
+void Shell::commitReadingProgress()
+{
+    if (!m_library || !m_library->isOpen() || !m_progressPart) {
+        return;
+    }
+
+    const auto it = m_readingSessions.constFind(m_progressPart);
+    m_progressPart = nullptr;
+    if (it == m_readingSessions.cend()) {
+        return;
+    }
+
+    m_library->updateReadingPosition(it->bookId, it->pageNumber, it->viewport);
+    m_library->recordActivity(it->bookId, it->sessionId, it->pageNumber, it->viewport, LibraryDatabase::ActivityKind::Progress);
+    updateHomePageBook(it->bookId);
+}
+
 void Shell::readRecentFilesSettings()
 {
-    // Read no. of max. recent items from okularpartrc, populate File->Open Recent menu-item as well as recentsListView on welcome screen
+    // Read no. of max. recent items from okularpartrc and populate File->Open Recent menu-item
     QString configFilePath = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + QLatin1Char('/') + QLatin1String("okularpartrc");
     const KConfigGroup confgrp = KSharedConfig::openConfig(configFilePath).data()->group(QStringLiteral("General"));
     const int defaultMaxRecentItems = 10;
     int maxRecentItems = confgrp.readEntry<int>("MaxRecentItems", defaultMaxRecentItems);
     m_recent->setMaxItems(maxRecentItems);
-    m_welcomeScreen->setMaxRecentItems(m_recent->maxItems());
-    m_welcomeScreen->loadRecents();
     m_recent->loadEntries(KSharedConfig::openConfig()->group(RecentFilesGroupKey()));
 }
 

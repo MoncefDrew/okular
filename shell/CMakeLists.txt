@@ -11,22 +11,22 @@ set(okular_SRCS
    okular_main.cpp
    shell.cpp
    shellutils.cpp
-   welcomescreen.cpp
+   librarydatabase.cpp
+   covermanager.cpp
+   bookcardwidget.cpp
+   libraryhomepage.cpp
 
    ../gui/recentitemsmodel.cpp
 
    shell.qrc
 )
 
-ki18n_wrap_ui(okular_SRCS
-    welcomescreen.ui)
-
 file(GLOB ICONS_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/../icons/*-apps-okular.png")
 ecm_add_app_icon(okular_SRCS ICONS ${ICONS_SRCS})
 
 add_executable(okular ${okular_SRCS})
 
-target_link_libraries(okular KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui)
+target_link_libraries(okular KF6::I18n KF6::Parts KF6::WindowSystem KF6::Crash KF6::IconThemes KF6::KIOGui KF6::Archive Qt6::Sql)
 if (TARGET Qt6::DBus)
     target_link_libraries(okular Qt6::DBus)
 endif()

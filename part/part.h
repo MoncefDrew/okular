@@ -23,10 +23,13 @@
 #define Q_NOREPLY
 #endif // HAVE_DBUS
 #include <QIcon>
+#include <QImage>
 #include <QList>
 #include <QPointer>
 #include <QProcess>
 #include <QUrl>
+#include <QVariantList>
+#include <QVariantMap>
 
 #include <KCompressionDevice>
 #include <KIO/Job>
@@ -88,6 +91,7 @@ namespace Okular
 {
 class BrowserExtension;
 class ExportFormat;
+class LibraryCoverObserver;
 
 /**
  * Describes the possible embedding modes of the part
@@ -166,6 +170,11 @@ public Q_SLOTS: // dbus
     Q_SCRIPTABLE uint pages();
     Q_SCRIPTABLE uint currentPage();
     Q_SCRIPTABLE QString currentDocument();
+    Q_SCRIPTABLE QString currentViewport() const;
+    Q_SCRIPTABLE void setNextViewport(const QString &viewportDesc, int pageNumber);
+    Q_SCRIPTABLE void requestCoverImage(int maxWidth, int maxHeight);
+    Q_SCRIPTABLE void applyLibrarySectionStatuses(const QVariantMap &statusesByKey);
+    Q_SCRIPTABLE QVariantList outlineForLibrary() const;
     Q_SCRIPTABLE QString documentMetaData(const QString &metaData) const;
     Q_SCRIPTABLE void slotPreferences();
     Q_SCRIPTABLE void slotFind();
@@ -202,6 +211,11 @@ Q_SIGNALS:
      * \param pageNumber page to show (1-indexed)
      */
     void requestOpenNewlySignedFile(const QString &path, int pageNumber);
+    void documentOpened();
+    void documentAboutToClose();
+    void readingPositionChanged(int pageNumber, const QString &viewport);
+    void coverImageReady(const QString &documentPath, const QImage &image);
+    void sectionStatusesChanged(const QVariantMap &changedStatuses);
 
 protected:
     // reimplemented from KParts::ReadWritePart
@@ -463,6 +477,7 @@ private:
 
     KXMLGUIClient *m_generatorGuiClient;
     FileKeeper *m_keeper;
+    LibraryCoverObserver *m_coverObserver = nullptr;
 
     // Timer for m_infoMessage
     QTimer *m_infoTimer;
